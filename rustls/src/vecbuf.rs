@@ -1,6 +1,7 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::{cmp, mem};
+use zeroize::Zeroize;
 #[cfg(feature = "std")]
 use std::io;
 #[cfg(feature = "std")]
@@ -24,6 +25,8 @@ pub(crate) struct ChunkVecBuffer {
 
     /// The total upper limit (in bytes) of this object.
     limit: Option<usize>,
+    /// Clear received application data before reusing or freeing chunks.
+    wipe: bool,
 }
 
 impl ChunkVecBuffer {
@@ -32,6 +35,7 @@ impl ChunkVecBuffer {
             prefix_used: 0,
             chunks: VecDeque::new(),
             limit,
+            wipe: false,
         }
     }
 
@@ -44,6 +48,12 @@ impl ChunkVecBuffer {
     /// A [`None`] limit is interpreted as no limit.
     pub(crate) fn set_limit(&mut self, new_limit: Option<usize>) {
         self.limit = new_limit;
+    }
+
+    /// Enable wiping before the first plaintext chunk is added.
+    #[cfg(feature = "std")]
+    pub(crate) fn enable_wiping(&mut self) {
+        self.wipe = true;
     }
 
     /// If we're empty
@@ -171,16 +181,24 @@ impl ChunkVecBuffer {
 
     fn consume(&mut self, used: usize) {
         // first, mark the rightmost extent of the used buffer
+        let mut previous = self.prefix_used;
         self.prefix_used += used;
 
         // then reduce `prefix_used` by discarding wholly-covered
         // buffers
-        while let Some(buf) = self.chunks.front() {
+        while let Some(buf) = self.chunks.front_mut() {
             if self.prefix_used < buf.len() {
+                if self.wipe {
+                    buf[previous..self.prefix_used].zeroize();
+                }
                 return;
             } else {
                 self.prefix_used -= buf.len();
+                if self.wipe {
+                    buf.zeroize();
+                }
                 self.chunks.pop_front();
+                previous = 0;
             }
         }
 
@@ -230,8 +248,32 @@ impl ChunkVecBuffer {
     }
 }
 
+impl Drop for ChunkVecBuffer {
+    /// Wipe remaining plaintext when a connection closes before the reader drains it.
+    fn drop(&mut self) {
+        if self.wipe {
+            for chunk in &mut self.chunks {
+                chunk.zeroize();
+            }
+        }
+    }
+}
+
 #[cfg(all(test, feature = "std"))]
 mod tests {
+    /// A partial read clears the consumed region while the chunk stays owned.
+    #[test]
+    fn wiping_queue_clears_consumed_prefix() {
+        let mut queue = ChunkVecBuffer::new(None);
+        queue.enable_wiping();
+        queue.append(b"SYNTHETICnext".to_vec());
+        let mut first = [0; 9];
+        assert_eq!(queue.read(&mut first).unwrap(), first.len());
+        assert_eq!(&first, b"SYNTHETIC");
+        assert_eq!(&queue.chunks[0][..9], &[0; 9]);
+        assert_eq!(queue.chunk(), Some(&b"next"[..]));
+    }
+
     use alloc::vec;
     use alloc::vec::Vec;
 

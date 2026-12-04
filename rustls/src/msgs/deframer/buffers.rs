@@ -1,6 +1,7 @@
 use alloc::vec::Vec;
 use core::mem;
 use core::ops::Range;
+use zeroize::Zeroize;
 #[cfg(feature = "std")]
 use std::io;
 
@@ -156,11 +157,21 @@ pub(crate) struct DeframerVecBuffer {
 
     /// What size prefix of `buf` is used.
     used: usize,
+
+    /// Clear record storage that may have held in-place decrypted data.
+    wipe: bool,
 }
 
 impl DeframerVecBuffer {
+    /// Enable wiping before the first record is read.
+    #[cfg(feature = "std")]
+    pub(crate) fn enable_wiping(&mut self) {
+        self.wipe = true;
+    }
+
     /// Discard `taken` bytes from the start of our buffer.
     pub(crate) fn discard(&mut self, taken: usize) {
+        let previous = self.used;
         #[allow(clippy::comparison_chain)]
         if taken < self.used {
             /* Before:
@@ -182,6 +193,9 @@ impl DeframerVecBuffer {
         } else if taken >= self.used {
             self.used = 0;
         }
+        if self.wipe {
+            self.buf[self.used..previous].zeroize();
+        }
     }
 
     pub(crate) fn filled_mut(&mut self) -> &mut [u8] {
@@ -190,6 +204,15 @@ impl DeframerVecBuffer {
 
     pub(crate) fn filled(&self) -> &[u8] {
         &self.buf[..self.used]
+    }
+}
+
+impl Drop for DeframerVecBuffer {
+    /// Clear records still queued on error or cancellation.
+    fn drop(&mut self) {
+        if self.wipe {
+            self.buf.zeroize();
+        }
     }
 }
 
@@ -241,11 +264,23 @@ impl DeframerVecBuffer {
         // Also, reduce the buffer size if there are neither full nor partial messages in it,
         // which usually means that the other side suspended sending data.
         let need_capacity = Ord::min(allow_max, self.used + READ_SIZE);
-        if need_capacity > self.buf.len() {
+        let shrink = self.used == 0 || self.buf.len() > allow_max;
+        if self.wipe
+            && (need_capacity > self.buf.capacity() || (shrink && need_capacity < self.buf.capacity()))
+        {
+            // Move pending bytes before erasing the old allocation. Do not
+            // let Vec growth or shrinking release record storage behind our back.
+            let mut next = alloc::vec![0; need_capacity];
+            next[..self.used].copy_from_slice(&self.buf[..self.used]);
+            self.buf.zeroize();
+            self.buf = next;
+        } else if need_capacity > self.buf.len() {
             self.buf.resize(need_capacity, 0);
-        } else if self.used == 0 || self.buf.len() > allow_max {
+        } else if shrink {
             self.buf.resize(need_capacity, 0);
-            self.buf.shrink_to(need_capacity);
+            if !self.wipe {
+                self.buf.shrink_to(need_capacity);
+            }
         }
 
         Ok(())
@@ -292,5 +327,24 @@ impl<'a> DeframerSliceBuffer<'a> {
 
     pub(crate) fn filled_mut(&mut self) -> &mut [u8] {
         &mut self.buf[self.discard..]
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::DeframerVecBuffer;
+
+    /// After compaction, the discarded bytes must be zero before the next read.
+    #[test]
+    fn wiping_deframer_clears_discarded_storage() {
+        let mut buffer = DeframerVecBuffer::default();
+        buffer.enable_wiping();
+        buffer.extend(b"SYNTHETICnext");
+        buffer.discard(9);
+        assert_eq!(buffer.filled(), b"next");
+        assert!(buffer.buf[4..13].iter().all(|&byte| byte == 0));
+
+        buffer.discard(4);
+        assert!(buffer.buf.iter().all(|&byte| byte == 0));
     }
 }

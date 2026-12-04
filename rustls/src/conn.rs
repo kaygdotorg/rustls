@@ -586,6 +586,17 @@ impl<Data> ConnectionCommon<Data> {
 
 #[cfg(feature = "std")]
 impl<Data> ConnectionCommon<Data> {
+    /// Erase the buffered record storage and consumed application plaintext.
+    ///
+    /// Call this before reading any TLS records. The buffers are also erased
+    /// if the connection closes while bytes are still queued. Callers remain
+    /// responsible for bytes copied into their own buffers and should leave
+    /// early data disabled when using this option.
+    pub fn enable_receive_buffer_wiping(&mut self) {
+        self.deframer_buffer.enable_wiping();
+        self.core.common_state.received_plaintext.enable_wiping();
+    }
+
     /// Returns an object that allows reading plaintext.
     pub fn reader(&mut self) -> Reader<'_> {
         let common = &mut self.core.common_state;

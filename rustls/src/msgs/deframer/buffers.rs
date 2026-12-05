@@ -1,9 +1,9 @@
 use alloc::vec::Vec;
 use core::mem;
 use core::ops::Range;
-use zeroize::Zeroize;
 #[cfg(feature = "std")]
 use std::io;
+use zeroize::Zeroize;
 
 #[cfg(feature = "std")]
 use crate::msgs::message::MAX_WIRE_SIZE;
@@ -169,6 +169,22 @@ impl DeframerVecBuffer {
         self.wipe = true;
     }
 
+    /// Preserve pending bytes and clear the old allocation before replacing it.
+    fn replace_storage(&mut self, capacity: usize) {
+        let mut next = alloc::vec![0; capacity];
+        next[..self.used].copy_from_slice(&self.buf[..self.used]);
+        self.erase_storage();
+        #[cfg(all(test, feature = "std"))]
+        tests::observe_retired(&self.buf);
+        self.buf = next;
+    }
+
+    /// Clear a retiring allocation, including spare initialized record storage.
+    fn erase_storage(&mut self) {
+        self.buf.as_mut_slice().zeroize();
+        self.buf.spare_capacity_mut().zeroize();
+    }
+
     /// Discard `taken` bytes from the start of our buffer.
     pub(crate) fn discard(&mut self, taken: usize) {
         let previous = self.used;
@@ -211,8 +227,10 @@ impl Drop for DeframerVecBuffer {
     /// Clear records still queued on error or cancellation.
     fn drop(&mut self) {
         if self.wipe {
-            self.buf.zeroize();
+            self.erase_storage();
         }
+        #[cfg(all(test, feature = "std"))]
+        tests::observe_retired(&self.buf);
     }
 }
 
@@ -266,14 +284,12 @@ impl DeframerVecBuffer {
         let need_capacity = Ord::min(allow_max, self.used + READ_SIZE);
         let shrink = self.used == 0 || self.buf.len() > allow_max;
         if self.wipe
-            && (need_capacity > self.buf.capacity() || (shrink && need_capacity < self.buf.capacity()))
+            && (need_capacity > self.buf.capacity()
+                || (shrink && need_capacity < self.buf.capacity()))
         {
             // Move pending bytes before erasing the old allocation. Do not
             // let Vec growth or shrinking release record storage behind our back.
-            let mut next = alloc::vec![0; need_capacity];
-            next[..self.used].copy_from_slice(&self.buf[..self.used]);
-            self.buf.zeroize();
-            self.buf = next;
+            self.replace_storage(need_capacity);
         } else if need_capacity > self.buf.len() {
             self.buf.resize(need_capacity, 0);
         } else if shrink {
@@ -293,7 +309,9 @@ impl DeframerVecBuffer {
         let len = bytes.len();
         let start = self.used;
         let end = start + len;
-        if self.buf.len() < end {
+        if self.wipe && end > self.buf.capacity() {
+            self.replace_storage(end);
+        } else if self.buf.len() < end {
             self.buf.resize(end, 0);
         }
         self.buf[start..end].copy_from_slice(bytes);
@@ -334,6 +352,51 @@ impl<'a> DeframerSliceBuffer<'a> {
 mod tests {
     use super::DeframerVecBuffer;
 
+    std::thread_local! {
+        static RETIRED: core::cell::Cell<Option<bool>> = const { core::cell::Cell::new(None) };
+    }
+
+    /// Inspect initialized bytes after the erasure step while the storage is still owned.
+    pub(super) fn observe_retired(bytes: &[u8]) {
+        RETIRED.with(|probe| {
+            if probe.get().is_some() {
+                probe.set(Some(bytes.iter().all(|&byte| byte == 0)));
+            }
+        });
+    }
+
+    /// Socket reads and handshake reassembly both replace full allocations.
+    #[test]
+    fn wiping_deframer_growth_clears_retired_storage() {
+        let mut buffer = DeframerVecBuffer::default();
+        buffer.enable_wiping();
+        buffer.extend(b"first");
+        RETIRED.with(|probe| {
+            probe.set(Some(false));
+            buffer.prepare_read(false).unwrap();
+            assert_eq!(probe.replace(Some(false)), Some(true));
+            assert_eq!(buffer.filled(), b"first");
+
+            buffer.extend(&[42; 8192]);
+            assert_eq!(probe.replace(None), Some(true));
+            assert_eq!(&buffer.filled()[..5], b"first");
+            assert_eq!(&buffer.filled()[5..], &[42; 8192]);
+        });
+    }
+
+    /// Closing an unread deframer retires its plaintext.
+    #[test]
+    fn wiping_deframer_drop_clears_retired_storage() {
+        let mut buffer = DeframerVecBuffer::default();
+        buffer.enable_wiping();
+        buffer.extend(b"unread plaintext");
+        RETIRED.with(|probe| {
+            probe.set(Some(false));
+            drop(buffer);
+            assert_eq!(probe.replace(None), Some(true));
+        });
+    }
+
     /// After compaction, the discarded bytes must be zero before the next read.
     #[test]
     fn wiping_deframer_clears_discarded_storage() {
@@ -342,7 +405,11 @@ mod tests {
         buffer.extend(b"SYNTHETICnext");
         buffer.discard(9);
         assert_eq!(buffer.filled(), b"next");
-        assert!(buffer.buf[4..13].iter().all(|&byte| byte == 0));
+        assert!(
+            buffer.buf[4..13]
+                .iter()
+                .all(|&byte| byte == 0)
+        );
 
         buffer.discard(4);
         assert!(buffer.buf.iter().all(|&byte| byte == 0));
